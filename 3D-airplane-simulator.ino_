@@ -1,0 +1,366 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+#define LARGURA 128
+#define ALTURA 64
+#define OLED_ADDR 0x3C
+#define BUZZER 8
+#define BOTAO 2
+
+// Se o aviao picar para o lado errado ao inclinar para frente, troque para true
+#define INVERTE_PITCH false
+
+// Limites dos alarmes (com histerese)
+const float PULL_ON = 25;    // nariz para baixo
+const float PULL_OFF = 18;
+const float STALL_ON = 25;   // nariz para cima
+const float STALL_OFF = 18;
+const float BANK_ON = 45;    // inclinacao lateral
+const float BANK_OFF = 40;
+
+const float PPD = 1.2;       // pixels por grau no horizonte artificial
+
+const int MPU = 0x68;
+
+Adafruit_SSD1306 display(LARGURA, ALTURA, &Wire, -1);
+
+const float CX = 64;
+const float CY = 34;
+
+// Estado
+float rollVis = 0;
+float pitchVis = 0;      // positivo = nariz para baixo (inclinar para frente)
+int tela = 0;            // 0 = aviao, 1 = horizonte artificial
+byte modo = 0;           // 0 nenhum, 1 PULL UP, 2 STALL, 3 BANK ANGLE
+byte modoAnt = 0;
+byte bip = 0;
+unsigned long proximoSom = 0;
+unsigned long ultimoDisplay = 0;
+bool botaoAnt = HIGH;
+unsigned long tBotao = 0;
+
+// ---------- Aviao 3D ----------
+float cr, sr, cp, sp;
+const float ELEV_S = 0.5;    // visao de tras e de cima (elevacao ~30 graus)
+const float ELEV_C = 0.866;
+
+void pose(float roll, float pitchDown) {
+  float r = roll * DEG_TO_RAD;
+  float p = pitchDown * DEG_TO_RAD;
+  cr = cos(r); sr = sin(r);
+  cp = cos(p); sp = sin(p);
+}
+
+void proj(float x, float y, float z, int &sx, int &sy) {
+  float x1 = x * cr + z * sr;        // roll em torno do eixo do nariz
+  float z1 = -x * sr + z * cr;
+  float y2 = y * cp + z1 * sp;       // pitch em torno do eixo das asas
+  float z2 = -y * sp + z1 * cp;
+  sx = (int)(CX + x1);
+  sy = (int)(CY - (y2 * ELEV_S + z2 * ELEV_C));
+}
+
+void tri3(float x1, float y1, float z1, float x2, float y2, float z2, float x3, float y3, float z3) {
+  int a, b, c, d, e, f;
+  proj(x1, y1, z1, a, b);
+  proj(x2, y2, z2, c, d);
+  proj(x3, y3, z3, e, f);
+  display.fillTriangle(a, b, c, d, e, f, SSD1306_WHITE);
+}
+
+void quad3(float x1, float y1, float z1, float x2, float y2, float z2,
+           float x3, float y3, float z3, float x4, float y4, float z4) {
+  tri3(x1, y1, z1, x2, y2, z2, x3, y3, z3);
+  tri3(x1, y1, z1, x3, y3, z3, x4, y4, z4);
+}
+
+void desenhaAviao(float roll, float pitchDown) {
+  pose(roll, pitchDown);
+
+  // Asas (levemente em V)
+  quad3(-3, 8, 0, -27, -10, 2, -27, -15, 2, -3, -4, 0);
+  quad3(3, 8, 0, 27, -10, 2, 27, -15, 2, 3, -4, 0);
+
+  // Estabilizador horizontal
+  quad3(-3, -15, 0, -12, -22, 1, -12, -25, 1, -3, -19, 0);
+  quad3(3, -15, 0, 12, -22, 1, 12, -25, 1, 3, -19, 0);
+
+  // Fuselagem
+  tri3(0, 26, 0, -3, 14, 0, 3, 14, 0);
+  quad3(-3, 14, 0, 3, 14, 0, 3, -16, 0, -3, -16, 0);
+  tri3(-3, -16, 0, 3, -16, 0, 0, -24, 0);
+
+  // Deriva (leme vertical)
+  tri3(0, -8, 1, 0, -23, 11, 0, -24, 0);
+
+  // Cabine do piloto
+  int a, b, c, d;
+  proj(-1.5, 18, 0.5, a, b);
+  proj(1.5, 18, 0.5, c, d);
+  display.drawLine(a, b, c, d, SSD1306_BLACK);
+}
+
+// ---------- Alertas na tela ----------
+void desenhaAlerta() {
+  if (modo == 0) return;
+  if ((millis() / 250) % 2 != 0) return;
+
+  display.setTextColor(SSD1306_WHITE);
+  if (modo == 1) {
+    display.fillRect(18, 46, 92, 18, SSD1306_BLACK);
+    display.drawRect(18, 46, 92, 18, SSD1306_WHITE);
+    display.setTextSize(2);
+    display.setCursor(24, 48);
+    display.print("PULL UP");
+  } else if (modo == 2) {
+    display.fillRect(30, 46, 68, 18, SSD1306_BLACK);
+    display.drawRect(30, 46, 68, 18, SSD1306_WHITE);
+    display.setTextSize(2);
+    display.setCursor(35, 48);
+    display.print("STALL");
+  } else {
+    display.fillRect(30, 54, 68, 10, SSD1306_BLACK);
+    display.setTextSize(1);
+    display.setCursor(34, 56);
+    display.print("BANK ANGLE");
+  }
+}
+
+// ---------- Tela 0: aviao ----------
+void telaAviao(float roll, float pitchDown) {
+  display.clearDisplay();
+
+  display.drawFastHLine(0, 34, 10, SSD1306_WHITE);
+  display.drawFastHLine(118, 34, 10, SSD1306_WHITE);
+
+  desenhaAviao(roll, pitchDown);
+
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.print("ROLL");
+  display.setCursor(0, 9);
+  display.print(roll, 0);
+  display.print((char)247);
+
+  display.setCursor(92, 0);
+  display.print("PITCH");
+  display.setCursor(92, 9);
+  display.print(-pitchDown, 0);   // positivo = nariz para cima
+  display.print((char)247);
+
+  desenhaAlerta();
+  display.display();
+}
+
+// ---------- Tela 1: horizonte artificial ----------
+void marcaBank(float graus, int comp) {
+  const float R = 29;
+  float a = graus * DEG_TO_RAD;
+  int x1 = (int)(CX + R * sin(a));
+  int y1 = (int)(CY - R * cos(a));
+  int x2 = (int)(CX + (R - comp) * sin(a));
+  int y2 = (int)(CY - (R - comp) * cos(a));
+  display.drawLine(x1, y1, x2, y2, SSD1306_WHITE);
+}
+
+void telaHorizonte(float roll, float pitchDown) {
+  display.clearDisplay();
+
+  float pitchUp = -pitchDown;
+  if (roll > 85) roll = 85;
+  if (roll < -85) roll = -85;
+
+  float rad = roll * DEG_TO_RAD;
+  float s = sin(rad);
+  float c = cos(rad);
+  float d = pitchUp * PPD;   // nariz para cima = horizonte desce
+
+  // Horizonte e chao pontilhado
+  for (int x = 0; x < LARGURA; x++) {
+    int yh = (int)(CY + (d - (x - CX) * s) / c);
+    if (yh >= 0 && yh < ALTURA) {
+      display.drawPixel(x, yh, SSD1306_WHITE);
+      if (yh + 1 < ALTURA) display.drawPixel(x, yh + 1, SSD1306_WHITE);
+    }
+    if (x % 4 == 0) {
+      int y0 = yh + 4;
+      if (y0 < 0) y0 = 0;
+      for (int y = y0; y < ALTURA; y += 3) display.drawPixel(x, y, SSD1306_WHITE);
+    }
+  }
+
+  // Escala de pitch (degraus a cada 10 graus)
+  for (int k = -2; k <= 2; k++) {
+    if (k == 0) continue;
+    float dk = d - k * 10 * PPD;
+    float px = CX + dk * s;
+    float py = CY + dk * c;
+    if (py < 12 || py > 54) continue;
+    int len = (abs(k) == 2) ? 14 : 9;
+    display.drawLine((int)(px - c * len), (int)(py + s * len),
+                     (int)(px + c * len), (int)(py - s * len), SSD1306_WHITE);
+  }
+
+  // Escala de bank no topo
+  marcaBank(0, 5);
+  marcaBank(10, 3); marcaBank(-10, 3);
+  marcaBank(20, 3); marcaBank(-20, 3);
+  marcaBank(30, 5); marcaBank(-30, 5);
+  marcaBank(45, 3); marcaBank(-45, 3);
+  marcaBank(60, 5); marcaBank(-60, 5);
+
+  // Ponteiro de bank
+  float phi = -roll;
+  if (phi > 60) phi = 60;
+  if (phi < -60) phi = -60;
+  float pr = phi * DEG_TO_RAD;
+  float tx = CX + 24 * sin(pr);
+  float ty = CY - 24 * cos(pr);
+  float bx = CX + 18 * sin(pr);
+  float by = CY - 18 * cos(pr);
+  float nx = cos(pr) * 3;
+  float ny = sin(pr) * 3;
+  display.fillTriangle((int)tx, (int)ty, (int)(bx + nx), (int)(by + ny),
+                       (int)(bx - nx), (int)(by - ny), SSD1306_WHITE);
+
+  // Simbolo fixo do aviao
+  display.fillRect(CX - 28, CY - 2, 20, 5, SSD1306_BLACK);
+  display.fillRect(CX + 9, CY - 2, 20, 5, SSD1306_BLACK);
+  display.fillRect(CX - 4, CY - 4, 9, 9, SSD1306_BLACK);
+  display.fillRect(CX - 26, CY - 1, 16, 3, SSD1306_WHITE);
+  display.fillRect(CX + 10, CY - 1, 16, 3, SSD1306_WHITE);
+  display.fillRect(CX - 2, CY - 2, 5, 5, SSD1306_WHITE);
+  display.drawPixel(CX, CY, SSD1306_BLACK);
+
+  // Valores
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.fillRect(0, 55, 32, 9, SSD1306_BLACK);
+  display.fillRect(96, 55, 32, 9, SSD1306_BLACK);
+  display.setCursor(1, 56);
+  display.print("R");
+  display.print(roll, 0);
+  display.setCursor(97, 56);
+  display.print("P");
+  display.print(pitchUp, 0);
+
+  desenhaAlerta();
+  display.display();
+}
+
+// ---------- Som ----------
+void atualizaSom() {
+  if (modo != modoAnt) {
+    noTone(BUZZER);
+    bip = 0;
+    proximoSom = 0;
+    modoAnt = modo;
+  }
+  if (modo == 0) return;
+
+  unsigned long agora = millis();
+
+  if (modo == 1) {
+    // PULL UP: duas subidas de tom ("whoop... whoop...") e pausa
+    int t = agora % 1100;
+    if (t < 250) {
+      tone(BUZZER, 400 + t * 4);
+    } else if (t >= 350 && t < 600) {
+      tone(BUZZER, 400 + (t - 350) * 4);
+    } else {
+      noTone(BUZZER);
+    }
+  } else if (modo == 2) {
+    // STALL: "grilo" rapido e agudo
+    if (agora >= proximoSom) {
+      tone(BUZZER, 2500, 45);
+      proximoSom = agora + 90;
+    }
+  } else {
+    // BANK ANGLE: tres bipes e pausa
+    if (agora >= proximoSom) {
+      if (bip < 3) {
+        tone(BUZZER, 1200, 100);
+        proximoSom = agora + 200;
+        bip++;
+      } else {
+        bip = 0;
+        proximoSom = agora + 500;
+      }
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin();
+
+  Wire.beginTransmission(MPU);
+  Wire.write(0x6B);
+  Wire.write(0);
+  Wire.endTransmission(true);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
+    Serial.println("OLED nao encontrado");
+    while (true);
+  }
+  Wire.setClock(400000);
+
+  pinMode(BUZZER, OUTPUT);
+  pinMode(BOTAO, INPUT_PULLUP);
+  tone(BUZZER, 1000, 100);
+}
+
+void loop() {
+  int16_t ax, ay, az;
+
+  Wire.beginTransmission(MPU);
+  Wire.write(0x3B);
+  Wire.endTransmission(false);
+  Wire.requestFrom(MPU, 6, true);
+
+  ax = Wire.read() << 8 | Wire.read();
+  ay = Wire.read() << 8 | Wire.read();
+  az = Wire.read() << 8 | Wire.read();
+
+  float roll = atan2((float)ay, (float)az) * 180.0 / PI;
+  float pitch = atan2((float)ax, sqrt((float)ay * ay + (float)az * az)) * 180.0 / PI;
+  if (INVERTE_PITCH) pitch = -pitch;
+
+  // Suavizacao (roll com tratamento da volta de +180 para -180)
+  float dif = roll - rollVis;
+  if (dif > 180) dif -= 360;
+  if (dif < -180) dif += 360;
+  rollVis += dif * 0.3;
+  if (rollVis > 180) rollVis -= 360;
+  if (rollVis < -180) rollVis += 360;
+  pitchVis = pitchVis * 0.7 + pitch * 0.3;
+
+  // Botao: troca de tela
+  bool b = digitalRead(BOTAO);
+  if (b == LOW && botaoAnt == HIGH && millis() - tBotao > 50) {
+    tela = !tela;
+    tBotao = millis();
+  }
+  botaoAnt = b;
+
+  // Alarmes com histerese (prioridade: PULL UP > STALL > BANK)
+  bool pull = (modo == 1) ? (pitch > PULL_OFF) : (pitch > PULL_ON);
+  bool stall = (modo == 2) ? (-pitch > STALL_OFF) : (-pitch > STALL_ON);
+  bool bank = (modo == 3) ? (abs(roll) > BANK_OFF) : (abs(roll) > BANK_ON);
+
+  if (pull) modo = 1;
+  else if (stall) modo = 2;
+  else if (bank) modo = 3;
+  else modo = 0;
+
+  atualizaSom();
+
+  if (millis() - ultimoDisplay > 35) {
+    ultimoDisplay = millis();
+    if (tela == 0) telaAviao(rollVis, pitchVis);
+    else telaHorizonte(rollVis, pitchVis);
+  }
+}
