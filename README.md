@@ -19,3 +19,5 @@ code for arduino/microcontroller with 0.96" (128x64) OLED display, MPU6050 senso
 | **MPU6050** | **SDA** → A5<br>**SCL** → A4<br>**VDC** → 3.3V<br>**GND** → GND | shares the I2C bus |
 | **Buzzer** | **Signal (+)** → D8<br>**GND (-)** → GND | pin set to `BUZZER 8` |
 | **Button** | **Pin** → D2<br>**Outro side** → GND | pin set to `BOTAO 2` |
+
+![png]("V:\Downloads\Arduino Airplane Simulator Wiring Diagram.png")
