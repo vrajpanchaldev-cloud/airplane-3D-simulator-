@@ -1,5 +1,5 @@
 # airplane-3D-simulator-
-it is my new project which is airplane 3d simulator in which the you can get the information about the airplane engine, lift, descend etc.
+it is my new project which is airplane 3d simulator in which 3D plane that pins, nose, and rolls as I tilt the sensor, with an artificial horizon and PULL UP, STALL, and BANK ANGLE alarms. All with Arduino UNO/Nano, MPU6050 (from a drone board), and a 0.96" OLED. In this i have use Arduino UNO but you can also use Arduino NANO
 
 # Diagram
 ![Diagram](https://github.com/vrajpanchaldev-cloud/airplane-3D-simulator-/blob/main/Arduino%20Airplane%20Simulator%20Wiring%20Diagram.png?raw=true)
